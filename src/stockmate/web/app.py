@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from stockmate import (
-    alerts, analysis, discovery, ideas, importers, intraday, markets, memory, orders, paper, performance, plans, portfolio, research, screenshots,
+    alerts, analysis, attachments, discovery, ideas, importers, intraday, markets, memory, orders, paper, performance, plans, portfolio, research, screenshots,
     symbols, sync, technical,
 )
 from stockmate.brokers.kis import KisError
@@ -215,21 +215,37 @@ def start_analysis() -> dict[str, Any]:
     return _analysis_state()
 
 
+class AttachedFile(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    data: str = Field(max_length=(attachments.MAX_UPLOAD_BYTES * 4) // 3 + 8)  # base64
+
+
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
+    files: list[AttachedFile] = Field(default_factory=list, max_length=attachments.MAX_FILES)
 
 
 @app.post("/api/ask")
 def ask(body: Question) -> dict[str, Any]:
+    """AI 탭 질문. 파일(zip, PDF, 이미지, 엑셀, 글 파일)을 붙일 수 있다 (attachments.py)."""
+    try:
+        uploads = [attachments.Upload(f.name, base64.b64decode(f.data, validate=True)) for f in body.files]
+    except binascii.Error:
+        raise HTTPException(400, "파일 데이터가 올바르지 않아요.") from None
     if not _ask_lock.acquire(blocking=False):
         raise HTTPException(409, "AI가 다른 질문이나 스크린샷을 처리하는 중이에요. 잠시 후 다시 시도하세요.")
     try:
-        answer = analysis.ask(_snapshot(), body.question)
+        files = attachments.prepare(uploads) if uploads else None
+        answer = analysis.ask(_snapshot(), body.question, files)
         return {
             "answer": answer.markdown,
+            "question": answer.question,
             "profile_notes": answer.profile_notes,
             "plan_changes": answer.plan_changes,
+            "files": {"read": files.read, "skipped": files.skipped} if files else None,
         }
+    except attachments.AttachmentError as e:
+        raise HTTPException(400, str(e)) from None
     except analysis.AnalysisError as e:
         raise HTTPException(502, str(e)) from None
     finally:

@@ -18,7 +18,7 @@ from typing import Any
 
 from sqlalchemy import select
 
-from stockmate import ideas, memory, plans, symbols, technical
+from stockmate import attachments, ideas, memory, plans, symbols, technical
 from stockmate.config import settings
 from stockmate.db import session_scope
 from stockmate.models import Idea, Instrument, Market, PlanItem
@@ -242,6 +242,37 @@ def _run_claude(prompt: str) -> str:
     return markdown
 
 
+def _run_claude_blocks(prompt: str, blocks: list[dict[str, Any]]) -> str:
+    """프롬프트 뒤에 첨부 블록(글·이미지·PDF)을 붙여 웹 검색만 허용한 claude -p를 실행한다 (stream-json 입력)."""
+    ANALYSIS_DIR.mkdir(parents=True, exist_ok=True)
+    message = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}, *blocks]}}
+    command = _claude_command()
+    command[command.index("--output-format") + 1] = "stream-json"
+    command += ["--input-format", "stream-json", "--verbose"]
+    try:
+        process = subprocess.run(
+            command, input=json.dumps(message, ensure_ascii=False) + "\n", capture_output=True, text=True,
+            timeout=TIMEOUT_SECONDS, cwd=ANALYSIS_DIR, env=claude_env(),
+        )  # fmt: skip
+    except FileNotFoundError:
+        raise AnalysisError("claude 명령을 찾을 수 없어요. .env의 CLAUDE_BIN을 확인하세요.") from None
+    except subprocess.TimeoutExpired:
+        raise AnalysisError(f"분석이 {TIMEOUT_SECONDS // 60}분 안에 끝나지 않았어요.") from None
+    result = None
+    for line in process.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "result":
+            result = event
+    text = (result or {}).get("result") or ""
+    if not result or result.get("is_error") or not text.strip():
+        detail = (text or process.stderr or process.stdout).strip()[-500:]
+        raise AnalysisError(f"AI 실행 실패: {detail or '빈 응답'}")
+    return text.strip()
+
+
 def run_claude(prompt: str) -> str:
     """웹 검색만 허용한 claude -p를 실행하고 응답 글을 돌려준다 (주간 종목 발굴에서도 쓴다)."""
     return _run_claude(prompt)
@@ -282,29 +313,37 @@ class Answer:
     markdown: str
     profile_notes: list[str]
     plan_changes: list[str] = field(default_factory=list)
+    question: str = ""  # 대화 기록에 남긴 질문 (첨부가 있으면 파일 이름이 붙는다)
 
 
-def ask(snapshot: dict[str, Any], question: str) -> Answer:
-    """질문에 답하고, 대화를 기록하고, 새로 알게 된 투자 성향을 프로필에 추가한다."""
+def ask(snapshot: dict[str, Any], question: str, files: attachments.Prepared | None = None) -> Answer:
+    """질문에 답하고, 대화를 기록하고, 새로 알게 된 투자 성향을 프로필에 추가한다.
+
+    files(첨부 파일)가 있으면 프롬프트에 첨부 설명을 넣고 내용 블록을 뒤에 붙여 보낸다.
+    """
     latest = latest_analysis()
     with session_scope() as session:
         context = memory.build_context(session, snapshot)
-    raw = _run_claude(
-        _QUESTION.format(
-            actions_guide=plans.ACTIONS_GUIDE,
-            ideas_guide=ideas.IDEAS_GUIDE,
-            today=datetime.now().strftime("%Y-%m-%d"),
-            question=question,
-            context=context,
-            latest=latest.markdown if latest else "(아직 없음)",
-            chart_guide=technical.CHART_GUIDE,
-            charts=chart_text(snapshot, question),
-            snapshot=json.dumps(snapshot, ensure_ascii=False, indent=1),
-        )
+    prompt = _QUESTION.format(
+        actions_guide=plans.ACTIONS_GUIDE,
+        ideas_guide=ideas.IDEAS_GUIDE,
+        today=datetime.now().strftime("%Y-%m-%d"),
+        question=question,
+        context=context,
+        latest=latest.markdown if latest else "(아직 없음)",
+        chart_guide=technical.CHART_GUIDE,
+        charts=chart_text(snapshot, question),
+        snapshot=json.dumps(snapshot, ensure_ascii=False, indent=1),
     )
+    if files is None:
+        raw = _run_claude(prompt)
+    else:
+        raw = _run_claude_blocks(prompt + "\n\n" + attachments.prompt_section(files), files.blocks)
     raw, actions = plans.split_actions_block(raw)
     raw, new_ideas = ideas.split_ideas_block(raw)
     answer, notes = memory.split_memory_blocks(raw)
+    if files is not None:  # 대화 기록에 무엇을 첨부했는지 남긴다 (내용은 data/uploads/에)
+        question = f"{question} (첨부: {', '.join(files.uploaded)} · {files.summary()})"
     memory.save_conversation(question, answer)
     remembered = memory.add_profile_notes("conversation", notes["profile"])
     remembered += memory.add_profile_notes("plan", notes["plan"])
@@ -312,7 +351,7 @@ def ask(snapshot: dict[str, Any], question: str) -> Answer:
         changes = plans.apply_actions(session, actions, "chat").summary
         if added := ideas.apply_ideas(session, new_ideas, "chat"):
             changes.append(f"추천 종목 {len(added)}개")
-    return Answer(answer, remembered, changes)
+    return Answer(answer, remembered, changes, question)
 
 
 _REBUILD = """당신은 한국 개인 투자자의 투자 비서입니다. 오늘은 {today}입니다.
